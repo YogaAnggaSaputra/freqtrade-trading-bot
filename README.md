@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=rect&color=0d1117&height=130&section=header&text=FREQTRADE%20TRADING%20BOT&fontSize=34&fontColor=f0b90b&fontAlignY=42&desc=layered%20risk%20management%20%C2%B7%20ml%20integration%20%C2%B7%20microservices&descAlignY=66&descSize=15&descColor=8b949e" width="100%"/>
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0b3d2e,100:14532d&height=170&section=header&text=Freqtrade%20Trading%20Bot&fontSize=40&fontColor=ecfdf5&fontAlignY=36&desc=an%20experiment%20in%20letting%20models%20earn%20their%20promotion&descAlignY=58&descSize=16&descColor=a7f3d0" width="100%"/>
 
 AI-powered cryptocurrency trading system built on Freqtrade, with layered
 risk management, machine-learning integration, and a microservice architecture.
 
-[![Python](https://img.shields.io/badge/Python-3.11+-161b22?style=flat-square&logo=python&logoColor=f0b90b)](https://www.python.org/)
-[![Freqtrade](https://img.shields.io/badge/Freqtrade-2026.3-161b22?style=flat-square&logoColor=f0b90b)](https://www.freqtrade.io/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-161b22?style=flat-square&logo=docker&logoColor=f0b90b)](https://docs.docker.com/compose/)
-[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-161b22?style=flat-square&logo=binance&logoColor=f0b90b)](https://www.binance.com/en/futures)
-[![License: MIT](https://img.shields.io/badge/License-MIT-161b22?style=flat-square&logoColor=f0b90b)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11+-14532d?style=for-the-badge&logo=python&logoColor=ecfdf5)](https://www.python.org/)
+[![Freqtrade](https://img.shields.io/badge/Freqtrade-2026.3-14532d?style=for-the-badge&logoColor=ecfdf5)](https://www.freqtrade.io/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-14532d?style=for-the-badge&logo=docker&logoColor=ecfdf5)](https://docs.docker.com/compose/)
+[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-14532d?style=for-the-badge&logo=binance&logoColor=ecfdf5)](https://www.binance.com/en/futures)
+[![License: MIT](https://img.shields.io/badge/License-MIT-14532d?style=for-the-badge&logoColor=ecfdf5)](LICENSE)
 
 </div>
 
