@@ -1,8 +1,36 @@
-# Freqtrade Trading Bot System
+<div align="center">
 
-AI-powered cryptocurrency trading bot built on Freqtrade framework with advanced risk management and machine learning integration.
+# Freqtrade Trading Bot
 
-> ⚠️ **DISCLAIMER**: Repo ini untuk **educational purposes only**. Trading cryptocurrency melibatkan risiko tinggi. Gunakan dengan bijak dan hanya dengan dana yang siap hilang.
+**AI-powered cryptocurrency trading system built on Freqtrade, with layered
+risk management, machine-learning integration, and a microservice architecture**
+
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Freqtrade](https://img.shields.io/badge/Freqtrade-2026.3-2E7D32)](https://www.freqtrade.io/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![Binance Futures](https://img.shields.io/badge/Exchange-Binance%20Futures-F0B90B?logo=binance)](https://www.binance.com/en/futures)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+</div>
+
+---
+
+> ⚠️ **Disclaimer:** Repositori ini untuk tujuan edukasi dan riset.
+> Trading cryptocurrency berisiko tinggi, termasuk kemungkinan kehilangan
+> seluruh modal. Selalu mulai dari dry-run/testnet, gunakan hanya dana yang
+> siap hilang, dan tinjau kodenya sebelum menjalankannya di akun live.
+> Penulis tidak bertanggung jawab atas kerugian yang timbul dari penggunaannya.
+
+## Daftar Isi
+
+- [Statistik Sistem](#-stats)
+- [Fitur Utama](#-fitur-utama)
+- [Struktur Repositori](#-struktur)
+- [Setup](#️-setup)
+- [Konfigurasi Strategi](#-konfigurasi-strategi)
+- [Keamanan](#-security)
+- [Kontribusi](#-contributing)
+- [Lisensi](#-license)
 
 ## 📊 Stats
 
@@ -255,7 +283,7 @@ MIT License — see [LICENSE](LICENSE) file.
 
 ---
 
-**Last Updated**: 29 August 2026
+**Last Updated**: 19 December 2026
 **Maintainer**: YogaAnggaSaputra
 **Status**: 🟡 Implementasi roadmap selesai; runtime, migrasi, dan testnet perlu dijalankan operator
 
