@@ -1,0 +1,42 @@
+<!DOCTYPE html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="300">
+<title>Trading Intelligence Dashboard</title>
+<style>
+body{font-family:system-ui;margin:1.5rem;background:#0f1115;color:#e6e6e6;max-width:1100px}
+.wrap{overflow-x:auto}table{border-collapse:collapse;margin:.5rem 0 1.5rem;width:100%}
+td,th{border:1px solid #2c313a;padding:.35rem .7rem;text-align:left;font-size:.92rem}
+th{background:#1a1e26}h2{margin-top:2rem;font-size:1.15rem}
+.bar{display:flex;align-items:center;gap:.6rem;margin:.25rem 0}
+.bar span{width:150px;font-size:.9rem}.track{flex:1;background:#1a1e26;height:14px;border-radius:3px}
+.track div{height:100%;border-radius:3px}
+input{background:#1a1e26;color:#e6e6e6;border:1px solid #2c313a;padding:.4rem .6rem;border-radius:4px}
+.cards{display:flex;gap:1rem;flex-wrap:wrap}.card{background:#161a21;padding:1rem;border-radius:8px;min-width:150px}
+.card b{font-size:1.5rem;display:block}
+</style></head><body>
+<h1>Trading Intelligence Dashboard</h1>
+<p>Data aktual per 2026-12-14 03:00 UTC · DRY-RUN/demo · kill switch ORANGE (menunggu reset Noir) · auto-refresh 5 menit</p>
+<div class=cards>
+<div class=card><b>1</b>total intent</div>
+<div class=card><b>0</b>experience (syarat belajar 100)</div>
+<div class=card><b>15</b>pair ter-skor</div>
+<div class=card><b>5</b>insiden terakhir</div>
+</div>
+<h2>Signal Funnel — gerbang paling memblokir</h2>
+<div class=bar><span>conf_short</span><div class=track><div style='width:100%;background:#4caf7d'></div></div><b>81</b></div><div class=bar><span>conf_long</span><div class=track><div style='width:99%;background:#4caf7d'></div></div><b>80</b></div><div class=bar><span>volume_ok</span><div class=track><div style='width:89%;background:#4caf7d'></div></div><b>72</b></div><div class=bar><span>tactical_ok</span><div class=track><div style='width:69%;background:#4caf7d'></div></div><b>56</b></div><div class=bar><span>adx_ok</span><div class=track><div style='width:38%;background:#4caf7d'></div></div><b>31</b></div><div class=bar><span>macro_ok</span><div class=track><div style='width:37%;background:#4caf7d'></div></div><b>30</b></div><div class=bar><span>hurst_ok</span><div class=track><div style='width:7%;background:#4caf7d'></div></div><b>6</b></div><div class=bar><span>no_fomo</span><div class=track><div style='width:2%;background:#4caf7d'></div></div><b>2</b></div><div class=bar><span>killzone</span><div class=track><div style='width:0%;background:#4caf7d'></div></div><b>0</b></div>
+<h2>Keputusan Risk-Gateway</h2>
+<div class=wrap><table class=''><tr><th>keputusan</th><th>jumlah</th></tr><tr><td>rejected</td><td>1</td></tr></table></div>
+<h2>Shadow Trading — PnL hipotetis per varian (closed)</h2>
+<p>belum ada data</p>
+<div class=wrap><table class=''><tr><th>varian</th><th>status</th><th>n</th><th>PnL USDT</th><th>expectancy R</th></tr><tr><td>entry_delay_1</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr><tr><td>original</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr><tr><td>sl_tight</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr><tr><td>sl_wide</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr><tr><td>tp_1.5r</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr><tr><td>tp_3r</td><td>invalid</td><td>1</td><td>0.00</td><td>None</td></tr></table></div>
+<h2>Kandidat Strategi (self-improving)</h2>
+<div class=wrap><table class=''><tr><th>varian</th><th>sampel</th><th>expectancy R</th><th>status</th></tr><tr><td colspan=9>belum ada data</td></tr></table></div>
+<h2>Pair Intelligence</h2>
+<input id=f placeholder="filter pair..." oninput="document.querySelectorAll('#pairs tr').forEach((r,i)=>{if(i)r.style.display=r.textContent.toLowerCase().includes(this.value.toLowerCase())?'':'none'})">
+<div class=wrap><table class=''><tr><th>pair</th><th>score</th><th>kelengkapan %</th><th>shadow n</th><th>expectancy R</th></tr><tr><td>BTC/USDT:USDT</td><td>99.8</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>ETH/USDT:USDT</td><td>97.7</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>SOL/USDT:USDT</td><td>93.0</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>ZEC/USDT:USDT</td><td>92.7</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>HYPE/USDT:USDT</td><td>90.2</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>XRP/USDT:USDT</td><td>90.1</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>BNB/USDT:USDT</td><td>88.2</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>DOGE/USDT:USDT</td><td>88.0</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>NEAR/USDT:USDT</td><td>87.6</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>1000PEPE/USDT:USDT</td><td>87.5</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>ENA/USDT:USDT</td><td>86.8</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>UNI/USDT:USDT</td><td>86.5</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>STRK/USDT:USDT</td><td>86.1</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>LTC/USDT:USDT</td><td>85.8</td><td>100</td><td>0</td><td>0.000</td></tr><tr><td>AAVE/USDT:USDT</td><td>85.6</td><td>100</td><td>0</td><td>0.000</td></tr></table></div>
+<script>document.querySelectorAll('table')[3].id='pairs'</script>
+<h2>Model Registry</h2>
+<div class=wrap><table class=''><tr><th>nama</th><th>role</th><th>status</th><th>sampel</th></tr><tr><td colspan=9>belum ada data</td></tr></table></div>
+<h2>Insiden Terakhir</h2>
+<div class=wrap><table class=''><tr><th>jenis</th><th>severity</th><th>detail</th><th>waktu</th></tr><tr><td>pair_stall</td><td>info</td><td>EVAA/USDT:USDT berhenti terisi >20 menit (satu pair)</td><td>2026-12-14 03:00:19.028948</td></tr><tr><td>pair_stall</td><td>info</td><td>ZRO/USDT:USDT berhenti terisi >20 menit (satu pair)</td><td>2026-12-14 03:00:19.027809</td></tr><tr><td>pair_stall</td><td>info</td><td>ASTER/USDT:USDT berhenti terisi >20 menit (satu pair)</td><td>2026-12-14 03:00:19.025767</td></tr><tr><td>stale_market_data</td><td>warning</td><td>3 pair aktif berhenti terisi >20 menit</td><td>2026-12-14 02:54:51.945382</td></tr><tr><td>stale_market_data</td><td>warning</td><td>65 pair candle terakhir >20 menit</td><td>2026-12-14 02:46:36.117584</td></tr></table></div>
+</body></html>

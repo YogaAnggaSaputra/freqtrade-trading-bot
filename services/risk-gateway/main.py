@@ -10,13 +10,15 @@ from engine import RiskGateway
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from macro_filter import MacroFilter
-from policy import load_policy
+from policy import CheckResult, RiskCheckResult, RiskDecisionEnum, load_policy
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
-from shared.db.session import close_db, init_db
-from shared.messaging import Channels, MessageBus
+from shared.db.models import RiskDecision as RiskDecisionRow
+from shared.db.models import TradeIntent as TradeIntentRow
+from shared.db.session import AsyncSessionLocal, close_db, init_db
+from shared.messaging import Channels, MessageBus, kill_switch_requests_close
 from shared.schemas import TradeIntent
-from shared.security import load_secrets_into_env
+from shared.security import get_secret, load_secrets_into_env
 
 load_secrets_into_env()
 logger = logging.getLogger("risk_gateway.main")
@@ -42,21 +44,74 @@ current_equity_gauge = Gauge(
 )
 ANOMALY_AUTO_PAUSE = os.getenv("ANOMALY_AUTO_PAUSE", "true").lower() == "true"
 EXECUTION_AUTO_PAUSE = os.getenv("EXECUTION_AUTO_PAUSE", "false").lower() == "true"
-DEAD_MAN_ENABLED = os.getenv("DEAD_MAN_ENABLED", "false").lower() == "true"
-DEAD_MAN_TIMEOUT_SECONDS = int(os.getenv("DEAD_MAN_TIMEOUT_SECONDS", "1800"))
+DEAD_MAN_ENABLED = os.getenv("DEAD_MAN_ENABLED", "true").lower() == "true"
+DEAD_MAN_TIMEOUT_SECONDS = int(os.getenv("DEAD_MAN_TIMEOUT_SECONDS", "600"))
+AUTO_DEPLOY_ON_START = os.getenv("AUTO_DEPLOY_ON_START", "true").lower() == "true"
+DEFAULT_STRATEGY = os.getenv("STRATEGY_NAME", "AITradingStrategy")
 
 
-async def fetch_equity() -> Decimal:
-    """Ambil totalWalletBalance dari binance-adapter. Fallback ke EQUITY_FALLBACK jika gagal."""
+async def _ensure_active_deployment() -> None:
+    """Seed one active deployment row on startup so fresh DBs do not block all trades."""
+    try:
+        import uuid
+        from datetime import UTC, datetime
+        from sqlalchemy import select
+        from shared.db.models import Deployment
+        from shared.db.session import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                select(Deployment).where(
+                    Deployment.strategy_version == DEFAULT_STRATEGY,
+                    Deployment.status == "active",
+                )
+            )
+            if result.scalar_one_or_none():
+                return
+            deployment = Deployment(
+                deployment_id=f"DEPLOY-{uuid.uuid4().hex[:8].upper()}",
+                strategy_version=DEFAULT_STRATEGY,
+                model_version=None,
+                config_version="freqtrade",
+                environment=os.getenv("TRADE_MODE", "demo"),
+                status="active",
+                deployed_at=datetime.now(UTC).replace(tzinfo=None),
+            )
+            db.add(deployment)
+            await db.commit()
+            logger.info("Seeded active deployment %s for %s", deployment.deployment_id, DEFAULT_STRATEGY)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to seed default deployment: %s", exc)
+
+
+async def fetch_live_equity() -> Decimal | None:
+    """Return a verified positive equity from the reconciled live snapshot (or live adapter)."""
+    try:
+        snapshot, _ = await risk_gateway.get_verified_live_snapshot()
+        if snapshot is not None and snapshot.equity > 0:
+            return snapshot.equity
+    except Exception:  # noqa: BLE001
+        pass
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
             async with session.get(f"{BINANCE_ADAPTER_URL}/account") as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    balance = data.get("totalWalletBalance", "0")
-                    return Decimal(str(balance))
+                    if data.get("trade_environment") == "live":
+                        balance = Decimal(str(data.get("totalMarginBalance") or data.get("totalWalletBalance", "0")))
+                        if balance.is_finite() and balance > 0:
+                            return balance
     except Exception:  # noqa: BLE001
         pass
+    return None
+
+
+async def fetch_equity() -> Decimal:
+    if policy.trading_mode == "live":
+        balance = await fetch_live_equity()
+        if balance is None:
+            raise HTTPException(status_code=503, detail="Live exchange equity unavailable")
+        return balance
     return EQUITY_FALLBACK
 
 
@@ -65,7 +120,7 @@ async def handle_market_anomaly(payload: dict) -> None:
     if not ANOMALY_AUTO_PAUSE or payload.get("severity") != "high":
         return
     reason = "market_feed_anomaly:" + ",".join(payload.get("reasons", []))
-    await risk_gateway._set_kill_switch("orange")
+    await risk_gateway._set_kill_switch("orange", reason=reason, source="anomaly-detection")
     await message_bus.publish(Channels.KILL_SWITCH, {
         "level": "orange", "reason": reason,
         "close_positions": False, "activated_by": "anomaly-detection",
@@ -75,9 +130,10 @@ async def handle_market_anomaly(payload: dict) -> None:
 async def handle_execution_alert(payload: dict) -> None:
     if not EXECUTION_AUTO_PAUSE or payload.get("type") != "execution_quality_alert":
         return
-    await risk_gateway._set_kill_switch("orange")
+    reason = "execution_quality:" + ",".join(payload.get("reasons", []))
+    await risk_gateway._set_kill_switch("orange", reason=reason, source="execution-profiler")
     await message_bus.publish(Channels.KILL_SWITCH, {
-        "level": "orange", "reason": "execution_quality:" + ",".join(payload.get("reasons", [])),
+        "level": "orange", "reason": reason,
         "close_positions": False, "activated_by": "execution-profiler",
     })
 
@@ -85,37 +141,73 @@ async def handle_execution_alert(payload: dict) -> None:
 async def _dead_man_loop() -> None:
     """Alert and freeze new entries if the market feed stops reporting."""
     import redis.asyncio as aioredis
-    from datetime import datetime
+    from datetime import UTC, datetime
 
     redis_client = aioredis.Redis(
         host=os.getenv("REDIS_HOST", "redis"),
         port=int(os.getenv("REDIS_PORT", "6379")),
-        password=os.getenv("REDIS_PASSWORD", "changeme"),
+        password=get_secret("redis_password") or os.getenv("REDIS_PASSWORD"),
         decode_responses=True,
     )
     key = "market:last_update:" + os.getenv("DEAD_MAN_SYMBOL", "BTCUSDT").upper().replace("/", "").replace(":", "")
+    # Recovery terverifikasi: kill switch orange dari dead-man hanya
+    # dibersihkan setelah feed segar terus-menerus selama jendela sehat.
+    # Orange dari source lain (manual/anomaly/execution/unknown) tidak
+    # pernah dibersihkan otomatis di sini.
+    recovery_seconds = int(os.getenv("DEAD_MAN_RECOVERY_SECONDS", "180"))
     alerted = False
+    healthy_since: datetime | None = None
     try:
         while True:
             try:
                 raw = await redis_client.get(key)
                 age = float("inf")
                 if raw:
-                    stamp = datetime.fromisoformat(str(raw))
-                    age = (datetime.utcnow() - stamp.replace(tzinfo=None)).total_seconds()
-                if age > DEAD_MAN_TIMEOUT_SECONDS:
+                    stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=UTC)
+                    age = (datetime.now(UTC) - stamp).total_seconds()
+                if age > DEAD_MAN_TIMEOUT_SECONDS or age < -30.0:
+                    healthy_since = None
                     if not alerted:
                         alerted = True
-                        await risk_gateway._set_kill_switch("orange")
+                        await risk_gateway._set_kill_switch(
+                            "orange",
+                            reason=f"dead_man_market_feed_stale:age={age:.0f}s",
+                            source="dead_man",
+                        )
                         await message_bus.publish(Channels.ALERT, {
                             "type": "dead_man_market_feed_stale", "severity": "high",
                             "key": key, "age_seconds": age,
                         })
-                elif alerted:
-                    alerted = False
-                    await message_bus.publish(Channels.ALERT, {
-                        "type": "dead_man_market_feed_recovered", "severity": "info", "key": key,
-                    })
+                else:
+                    now = datetime.now(UTC)
+                    if healthy_since is None:
+                        healthy_since = now
+                    healthy_for = (now - healthy_since).total_seconds()
+                    if healthy_for >= recovery_seconds:
+                        meta = await risk_gateway.get_kill_switch_meta()
+                        level = await redis_client.get("kill_switch:level")
+                        if level and meta and meta.get("source") == "dead_man":
+                            await risk_gateway._set_kill_switch(
+                                "green",
+                                reason="dead_man_feed_recovered_verified",
+                                source="dead_man_recovery",
+                            )
+                            logger.warning(
+                                "Kill switch orange (dead_man) cleared after "
+                                "verified healthy feed for %.0fs", healthy_for,
+                            )
+                            await message_bus.publish(Channels.ALERT, {
+                                "type": "dead_man_kill_switch_cleared",
+                                "severity": "info", "key": key,
+                                "healthy_seconds": healthy_for,
+                            })
+                    if alerted:
+                        alerted = False
+                        await message_bus.publish(Channels.ALERT, {
+                            "type": "dead_man_market_feed_recovered", "severity": "info", "key": key,
+                        })
             except Exception as exc:
                 logger.warning("Dead-man monitor check failed: %s", exc)
             await asyncio.sleep(60)
@@ -128,6 +220,8 @@ async def _dead_man_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    if AUTO_DEPLOY_ON_START:
+        await _ensure_active_deployment()
     await message_bus.connect()
     await macro_filter.start()  # Start economic calendar refresh
     await message_bus.subscribe(Channels.MARKET_ANOMALY, handle_market_anomaly)
@@ -158,9 +252,20 @@ async def get_policy():
     return policy.model_dump()
 
 
-@app.post("/validate", response_model=dict)
-async def validate_trade(trade: TradeIntent):
-    result = await risk_gateway.validate_trade(
+async def evaluate_trade_intent(trade: TradeIntent) -> RiskCheckResult:
+    environment = await risk_gateway.check_environment(trade.trade_mode)
+    if not environment.passed:
+        return RiskCheckResult(decision=RiskDecisionEnum.REJECTED, reason=environment.reason, checks=[environment])
+
+    if trade.trade_mode == "live":
+        equity = await fetch_live_equity()
+        if equity is None:
+            check = CheckResult(name="live_equity", passed=False, reason="Live exchange equity unavailable")
+            return RiskCheckResult(decision=RiskDecisionEnum.REJECTED, reason=check.reason, checks=[check])
+    else:
+        equity = trade.paper_equity or EQUITY_FALLBACK
+
+    return await risk_gateway.validate_trade(
         trade_id=trade.trade_id,
         client_order_id=trade.client_order_id,
         strategy_version=trade.strategy_version,
@@ -175,11 +280,54 @@ async def validate_trade(trade: TradeIntent):
         stop_loss=trade.stop_loss,
         take_profit=trade.take_profit,
         timeframe=trade.timeframe,
-        equity=await fetch_equity(),
-        trade_mode=os.getenv("TRADE_MODE", "demo"),
+        equity=equity,
+        trade_mode=trade.trade_mode,
     )
 
+
+async def _persist_risk_decision(trade: TradeIntent, result: RiskCheckResult) -> None:
+    """Persist intent + keputusan risiko untuk rejection intelligence.
+
+    Fail-open: kegagalan analytics tidak boleh mengubah keputusan trading.
+    trade_id adalah correlation ID dari strategi sampai execution.
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.merge(TradeIntentRow(
+                trade_id=trade.trade_id,
+                client_order_id=trade.client_order_id,
+                strategy_version=trade.strategy_version,
+                config_version=trade.config_version,
+                pair=trade.pair,
+                side=trade.side,
+                order_type=trade.order_type,
+                amount=trade.amount,
+                price=trade.price,
+                leverage=trade.leverage,
+                margin_mode=trade.margin_mode,
+                stop_loss=trade.stop_loss,
+                take_profit=trade.take_profit,
+                timeframe=trade.timeframe,
+                signal_metadata={"trade_mode": trade.trade_mode},
+            ))
+            await db.flush()  # intent harus ada sebelum FK risk_decisions
+            db.add(RiskDecisionRow(
+                trade_id=trade.trade_id,
+                decision=result.decision,
+                reason=result.reason,
+                checks=[c.model_dump() for c in result.checks],
+                approved_size=result.approved_size,
+            ))
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Persist risk decision failed (fail-open): %s", exc)
+
+
+@app.post("/validate", response_model=dict)
+async def validate_trade(trade: TradeIntent):
+    result = await evaluate_trade_intent(trade)
     trade_validations_total.labels(decision=result.decision.value).inc()
+    asyncio.create_task(_persist_risk_decision(trade, result))
 
     await message_bus.publish(Channels.RISK_DECISION, {
         "trade_id": trade.trade_id,
@@ -196,12 +344,13 @@ async def get_checks():
     """Run all checks independently and return results"""
     equity = await fetch_equity()
     current_equity_gauge.set(float(equity))
+    active_mode = os.getenv("TRADE_MODE", "demo")
     checks = [
         await risk_gateway.check_kill_switch(),
-        await risk_gateway.check_environment(os.getenv("TRADE_MODE", "demo")),
+        await risk_gateway.check_environment(active_mode),
         await risk_gateway.check_critical_alerts(),
-        await risk_gateway.check_daily_loss(equity=equity),
-        await risk_gateway.check_max_drawdown(equity=equity),
+        await risk_gateway.check_daily_loss(equity=equity, trade_mode=active_mode),
+        await risk_gateway.check_max_drawdown(equity=equity, trade_mode=active_mode),
     ]
     return {"checks": [c.model_dump() for c in checks]}
 
@@ -222,12 +371,14 @@ async def set_kill_switch(payload: dict):
     expected_pin = os.getenv("KILL_SWITCH_PIN", "")
     if expected_pin and pin != expected_pin:
         raise HTTPException(status_code=403, detail="Invalid kill-switch PIN")
-    await risk_gateway._set_kill_switch(level)
+    level = level.lower()
+    close_positions = kill_switch_requests_close(level)
+    await risk_gateway._set_kill_switch(level, reason=reason, source="manual")
     await message_bus.publish(Channels.KILL_SWITCH, {
-        "level": level.lower(), "reason": reason, "close_positions": level.lower() in {"red", "black"},
+        "level": level, "reason": reason, "close_positions": close_positions,
         "activated_by": "risk-gateway",
     })
-    return {"level": level.lower(), "reason": reason, "status": "ok"}
+    return {"level": level, "reason": reason, "status": "ok", "close_positions_requested": close_positions}
 
 
 @app.get("/metrics")
@@ -273,7 +424,7 @@ async def kelly_position_size():
     """
     from kelly_sizer import KellySizer
     equity = await fetch_equity()
-    result = await KellySizer.compute(equity)
+    result = await KellySizer.compute(equity, trade_mode=os.getenv("TRADE_MODE", "demo"))
     return {
         "equity_usdt": float(equity),
         "recommended_size_pct": result.size_pct,

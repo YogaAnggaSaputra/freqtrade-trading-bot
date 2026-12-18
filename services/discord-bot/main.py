@@ -1,5 +1,5 @@
-﻿"""
-main.py � Discord Gateway Bot
+"""
+main.py - Discord Gateway Bot
 ==============================
 Menggantikan Telegram Bot dengan Discord sebagai notification gateway.
 
@@ -21,27 +21,48 @@ import structlog
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from discord import app_commands
-from sqlalchemy import case, desc, func, select
+from sqlalchemy import case, desc, func, select, update
 
 from shared.db.models import (
     Deployment,
     Incident,
     KillSwitchLog,
+    PaperTradeOutcome,
     Position,
     TradeDossier,
+    TradeOutcome,
 )
 from shared.db.session import AsyncSessionLocal, init_db
-from shared.messaging import Channels, MessageBus
+from shared.messaging import Channels, MessageBus, kill_switch_requests_close
 from shared.schemas import KillSwitchLevelEnum
-from shared.security import get_secret, load_secrets_into_env
+from shared.security import get_secret, is_placeholder_secret, load_secrets_into_env
 
 load_secrets_into_env()
 logger = structlog.get_logger("discord_bot")
 
+def _parse_int_env(name: str, default: int = 0) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer env var %s=%r; falling back to %d", name, raw, default)
+        return default
+
+
 DISCORD_TOKEN         = get_secret("discord_bot_token")
-DISCORD_CHANNEL_ID    = int(os.getenv("DISCORD_CHANNEL_ID", "0"))
-DISCORD_ALERT_CHANNEL = int(os.getenv("DISCORD_ALERT_CHANNEL_ID", str(DISCORD_CHANNEL_ID)))
-AUTHORIZED_USER_ID    = int(os.getenv("DISCORD_AUTHORIZED_USER_ID", "0"))
+DISCORD_CHANNEL_ID    = _parse_int_env("DISCORD_CHANNEL_ID", 0)
+DISCORD_ALERT_CHANNEL = _parse_int_env("DISCORD_ALERT_CHANNEL_ID", DISCORD_CHANNEL_ID)
+AUTHORIZED_USER_ID    = _parse_int_env("DISCORD_AUTHORIZED_USER_ID", 0)
+
+
+def _active_outcome_model():
+    return TradeOutcome if os.getenv("TRADE_MODE", "demo").strip().lower() == "live" else PaperTradeOutcome
+
+
+def _active_outcome_table() -> str:
+    return "trade_outcomes" if os.getenv("TRADE_MODE", "demo").strip().lower() == "live" else "paper_trade_outcomes"
 
 message_bus = MessageBus()
 scheduler   = AsyncIOScheduler()
@@ -61,20 +82,32 @@ async def get_redis() -> aioredis.Redis:
     return _redis
 
 
-async def set_kill_switch_key(level: str) -> None:
+async def set_kill_switch_key(level: str) -> bool:
     """Tulis kill switch level ke Redis — sumber kebenaran yang sama dengan risk-gateway.
 
-    level 'green' menghapus key (normal operation). Gagal menulis hanya di-log,
-    jangan sampai menghalangi feedback ke operator.
+    Level 'green' menghapus key. Nilai balik menandakan apakah Redis berhasil diperbarui.
     """
     try:
         r = await get_redis()
         if not level or level.lower() in ("green", "none"):
             await r.delete("kill_switch:level")
+            await r.delete("kill_switch:meta")
         else:
             await r.set("kill_switch:level", level.lower())
+            # Metadata selaras risk-gateway: auto-recovery dead-man tidak
+            # boleh membersihkan kill switch manual dari Discord.
+            import json as _json
+            from datetime import UTC as _UTC, datetime as _dt
+            await r.set("kill_switch:meta", _json.dumps({
+                "level": level.lower(),
+                "reason": "set via discord-bot",
+                "source": "manual",
+                "set_at": _dt.now(_UTC).isoformat(),
+            }))
     except Exception as e:  # noqa: BLE001
         logger.warning("Failed to write kill_switch:level to Redis", error=str(e))
+        return False
+    return True
 
 # Color palette
 COLOR_GREEN  = 0x68D391
@@ -86,7 +119,11 @@ COLOR_GRAY   = 0x4A5568
 
 
 def authorized(interaction: discord.Interaction) -> bool:
-    return AUTHORIZED_USER_ID == 0 or interaction.user.id == AUTHORIZED_USER_ID
+    """Fail-closed authorization: DISCORD_AUTHORIZED_USER_ID must be explicitly configured."""
+    if AUTHORIZED_USER_ID <= 0:
+        logger.warning("Discord command rejected: DISCORD_AUTHORIZED_USER_ID is not configured")
+        return False
+    return interaction.user.id == AUTHORIZED_USER_ID
 
 
 class HermesBot(discord.Client):
@@ -140,8 +177,38 @@ async def cmd_status(interaction: discord.Interaction):
             ).where(TradeDossier.closed_at.isnot(None))
         )
         equity = eq_res.first()
+        total_trades = int(equity.total_trades or 0) if equity else 0
+        total_pnl = float(equity.total_pnl or 0) if equity else 0.0
+        if total_trades == 0:
+            for model_cls in (_active_outcome_model(), TradeOutcome if _active_outcome_model() is PaperTradeOutcome else PaperTradeOutcome):
+                out_res = await db.execute(
+                    select(
+                        func.sum(model_cls.pnl_abs).label("total_pnl"),
+                        func.count(model_cls.trade_id).label("total_trades"),
+                    )
+                )
+                out_eq = out_res.first()
+                if out_eq and (out_eq.total_trades or 0) > 0:
+                    total_trades = int(out_eq.total_trades or 0)
+                    total_pnl = float(out_eq.total_pnl or 0)
+                    break
 
-    ks_level = ks.level.value.upper() if ks else "GREEN"
+    redis_ks: str | None = None
+    try:
+        r = await get_redis()
+        raw_ks = await r.get("kill_switch:level")
+        if raw_ks:
+            redis_ks = str(raw_ks).strip().upper()
+    except Exception:
+        redis_ks = None
+
+    ks_active = ks is not None and ks.recovered_at is None
+    if redis_ks and redis_ks not in {"GREEN", "NONE"}:
+        ks_level = redis_ks
+        ks_reason = ks.reason if ks_active else "Active in Redis kill_switch:level"
+    else:
+        ks_level = ks.level.value.upper() if ks_active else "GREEN"
+        ks_reason = ks.reason if ks_active else "Normal operation"
     color_map = {
         "GREEN": COLOR_GREEN, "YELLOW": COLOR_YELLOW,
         "ORANGE": COLOR_ORANGE, "RED": COLOR_RED, "BLACK": 0x1A202C,
@@ -153,7 +220,7 @@ async def cmd_status(interaction: discord.Interaction):
     )
     embed.add_field(
         name="Kill Switch",
-        value=f"`{ks_level}` � {ks.reason if ks else 'Normal operation'}",
+        value=f"`{ks_level}` - {ks_reason}",
         inline=False,
     )
     deploy_text = "\n".join(
@@ -166,9 +233,8 @@ async def cmd_status(interaction: discord.Interaction):
         for p in positions
     ) or "No open positions"
     embed.add_field(name=f"Open Positions ({len(positions)})", value=pos_text, inline=False)
-    if equity:
-        embed.add_field(name="Total PnL", value=f"`{float(equity.total_pnl or 0):.4f}` USDT", inline=True)
-        embed.add_field(name="Total Trades", value=str(equity.total_trades or 0), inline=True)
+    embed.add_field(name="Total PnL", value=f"`{total_pnl:.4f}` USDT", inline=True)
+    embed.add_field(name="Total Trades", value=str(total_trades), inline=True)
     embed.set_footer(text="Hermes Trading Bot")
     await interaction.followup.send(embed=embed)
 
@@ -186,8 +252,8 @@ async def cmd_positions(interaction: discord.Interaction):
         embed = discord.Embed(title="Open Positions", description="No open positions", color=COLOR_GRAY)
         await interaction.followup.send(embed=embed)
         return
-    embed = discord.Embed(title="Open Positions", color=COLOR_BLUE, timestamp=datetime.now(UTC))
-    for p in positions:
+    embed = discord.Embed(title=f"Open Positions ({len(positions)})", color=COLOR_BLUE, timestamp=datetime.now(UTC))
+    for p in positions[:20]:
         pnl = float(p.unrealized_pnl or 0)
         pnl_str = "+" if pnl >= 0 else ""
         embed.add_field(
@@ -200,10 +266,9 @@ async def cmd_positions(interaction: discord.Interaction):
             ),
             inline=False,
         )
+    if len(positions) > 20:
+        embed.add_field(name="Truncated", value=f"+{len(positions) - 20} more open positions", inline=False)
     await interaction.followup.send(embed=embed)
-
-
-PERFORMANCE_ATTRIBUTION_URL = os.getenv("PERFORMANCE_ATTRIBUTION_URL", "http://performance-attribution:8000")
 
 
 @bot.tree.command(name="report", description="Tampilkan breakdown performa per regime/pair")
@@ -213,33 +278,45 @@ async def cmd_report(interaction: discord.Interaction):
         return
     await interaction.response.defer()
     try:
-        import aiohttp
-        async with aiohttp.ClientSession() as s:
-            async with s.get(f"{PERFORMANCE_ATTRIBUTION_URL}/report", timeout=8) as r:
-                if r.status != 200:
-                    await interaction.followup.send("Report service unreachable.")
-                    return
-                data = await r.json()
-        rows = data.get("rows", [])
+        from sqlalchemy import text as sql_text
+        primary_table = _active_outcome_table()
+        fallback_table = "trade_outcomes" if primary_table == "paper_trade_outcomes" else "paper_trade_outcomes"
+        used_table = primary_table
+        rows: list[dict] = []
+        async with AsyncSessionLocal() as db:
+            for tbl in (primary_table, fallback_table):
+                result = await db.execute(sql_text(f"""
+                  SELECT COALESCE(regime_at_entry, 'unknown') AS regime,
+                         pair, COALESCE(exit_reason, 'unknown') AS exit_reason,
+                         COUNT(*) AS trades, COALESCE(SUM(pnl_abs), 0) AS pnl,
+                         AVG(pnl_pct) AS avg_pnl,
+                         AVG(NULLIF(actual_rr, 0)) AS avg_actual_rr
+                  FROM {tbl}
+                  GROUP BY regime_at_entry, pair, exit_reason
+                  ORDER BY ABS(COALESCE(SUM(pnl_abs), 0)) DESC
+                  LIMIT 8
+                """))
+                rows = [dict(r) for r in result.mappings().all()]
+                if rows:
+                    used_table = tbl
+                    break
         if not rows:
             await interaction.followup.send("No trade data yet.")
             return
         embed = discord.Embed(
             title="Performance Attribution",
-            description=f"`{data.get('count', 0)}` closed trades by regime/pair/exit",
+            description=f"Top `{len(rows)}` breakdown by regime/pair/exit",
             color=COLOR_BLUE,
             timestamp=datetime.now(UTC),
         )
-        # Group top 8 by |pnl| desc
-        sorted_rows = sorted(rows, key=lambda x: abs(x.get("pnl", 0)), reverse=True)[:8]
-        for row in sorted_rows:
+        for row in rows:
             pair = row.get("pair", "?")
             regime = row.get("regime", "?")
             reason = row.get("exit_reason", "?")
-            pnl = float(row.get("pnl", 0))
+            pnl = float(row.get("pnl", 0) or 0)
             pnl_sign = "+" if pnl >= 0 else ""
-            trades = int(row.get("trades", 1))
-            avg_pnl = float(row.get("avg_pnl", 0))
+            trades = int(row.get("trades", 1) or 1)
+            avg_pnl = float(row.get("avg_pnl", 0) or 0)
             avg_rr = row.get("avg_actual_rr")
             rr_str = f" | RR {float(avg_rr):.2f}" if avg_rr is not None else ""
             embed.add_field(
@@ -251,7 +328,7 @@ async def cmd_report(interaction: discord.Interaction):
                 ),
                 inline=False,
             )
-        embed.set_footer(text=f"From {PERFORMANCE_ATTRIBUTION_URL}")
+        embed.set_footer(text=f"Direct DB query ({used_table})")
         await interaction.followup.send(embed=embed)
     except Exception as exc:
         await interaction.followup.send(f"Report error: {exc}")
@@ -265,8 +342,8 @@ async def cmd_report(interaction: discord.Interaction):
 @app_commands.choices(level=[
     app_commands.Choice(name="YELLOW - Pause entries, monitor", value="yellow"),
     app_commands.Choice(name="ORANGE - Halt all entries", value="orange"),
-    app_commands.Choice(name="RED - Full trading halt", value="red"),
-    app_commands.Choice(name="BLACK - Emergency nuclear stop", value="black"),
+    app_commands.Choice(name="RED - Halt entries, optional position close", value="red"),
+    app_commands.Choice(name="BLACK - Emergency halt, optional position close", value="black"),
 ])
 async def cmd_kill(interaction: discord.Interaction, level: str, reason: str = "Manual trigger via Discord"):
     if not authorized(interaction):
@@ -278,6 +355,16 @@ async def cmd_kill(interaction: discord.Interaction, level: str, reason: str = "
     except ValueError:
         await interaction.followup.send("Invalid level.", ephemeral=True)
         return
+    if not await set_kill_switch_key(level):
+        await interaction.followup.send("Could not confirm the kill switch in Redis.", ephemeral=True)
+        return
+    close_positions = kill_switch_requests_close(level)
+    await message_bus.publish(Channels.KILL_SWITCH, {
+        "level": level,
+        "reason": reason,
+        "close_positions": close_positions,
+        "activated_by": f"discord:{interaction.user.name}",
+    })
     async with AsyncSessionLocal() as db:
         log = KillSwitchLog(
             level=ks_level,
@@ -287,18 +374,20 @@ async def cmd_kill(interaction: discord.Interaction, level: str, reason: str = "
         )
         db.add(log)
         await db.commit()
-    await set_kill_switch_key(level)
-    await message_bus.publish(Channels.KILL_SWITCH, {
-        "level": level,
-        "reason": reason,
-        "activated_by": f"discord:{interaction.user.name}",
-    })
     color_map = {"yellow": COLOR_YELLOW, "orange": COLOR_ORANGE, "red": COLOR_RED, "black": 0x1A202C}
     embed = discord.Embed(
         title=f"KILL SWITCH ACTIVATED: {level.upper()}",
         description=f"**Reason:** {reason}\n**By:** {interaction.user.mention}",
         color=color_map.get(level, COLOR_RED),
         timestamp=datetime.now(UTC),
+    )
+    embed.add_field(
+        name="Open positions",
+        value=(
+            "Close requested. Check the exchange for fills."
+            if close_positions else "Automatic position close is inactive."
+        ),
+        inline=False,
     )
     await interaction.followup.send(embed=embed)
 
@@ -309,16 +398,17 @@ async def cmd_resume(interaction: discord.Interaction):
         await interaction.response.send_message("Unauthorized", ephemeral=True)
         return
     await interaction.response.defer()
+    if not await set_kill_switch_key("green"):
+        await interaction.followup.send("Could not confirm the reset in Redis.", ephemeral=True)
+        return
     async with AsyncSessionLocal() as db:
-        log = KillSwitchLog(
-            level=KillSwitchLevelEnum.YELLOW,
-            reason="Manual resume by operator",
-            activated_by=f"discord:{interaction.user.name}",
-            auto_recover=True,
+        now_naive = datetime.now(UTC).replace(tzinfo=None)
+        await db.execute(
+            update(KillSwitchLog)
+            .where(KillSwitchLog.recovered_at.is_(None))
+            .values(recovered_at=now_naive)
         )
-        db.add(log)
         await db.commit()
-    await set_kill_switch_key("green")
     await message_bus.publish(Channels.KILL_SWITCH, {
         "level": "green",
         "reason": "Manual resume",
@@ -326,7 +416,7 @@ async def cmd_resume(interaction: discord.Interaction):
     })
     embed = discord.Embed(
         title="Kill Switch Reset",
-        description="Trading has been **resumed**. All systems nominal.",
+        description="Entry pause cleared. New entries still require risk approval.",
         color=COLOR_GREEN,
         timestamp=datetime.now(UTC),
     )
@@ -348,23 +438,53 @@ async def cmd_equity(interaction: discord.Interaction):
             ).where(TradeDossier.closed_at.isnot(None))
         )
         equity = eq_res.first()
-        costs_res = await db.execute(
-            select(TradeDossier.fees_funding_slippage).where(TradeDossier.closed_at.isnot(None))
-        )
-        total_costs = sum(
-            (row[0] or {}).get("fees", 0) + (row[0] or {}).get("funding", 0)
-            for row in costs_res.all()
-        )
-        recent_res = await db.execute(
-            select(TradeDossier).where(TradeDossier.closed_at.isnot(None))
-            .order_by(desc(TradeDossier.closed_at)).limit(10)
-        )
-        recent = recent_res.scalars().all()
+        total_trades = int(equity.total_trades or 0) if equity else 0
+        total_pnl = float(equity.total_pnl or 0) if equity else 0.0
+        wins = int(equity.wins or 0) if equity else 0
+        total_costs = 0.0
+        recent_lines: list[str] = []
 
-    total_pnl    = float(equity.total_pnl or 0)
-    total_trades = equity.total_trades or 0
-    wins         = equity.wins or 0
-    win_rate     = (wins / total_trades * 100) if total_trades > 0 else 0.0
+        if total_trades > 0:
+            costs_res = await db.execute(
+                select(TradeDossier.fees_funding_slippage).where(TradeDossier.closed_at.isnot(None))
+            )
+            total_costs = sum(
+                (row[0] or {}).get("fees", 0) + (row[0] or {}).get("funding", 0)
+                for row in costs_res.all()
+            )
+            recent_res = await db.execute(
+                select(TradeDossier).where(TradeDossier.closed_at.isnot(None))
+                .order_by(desc(TradeDossier.closed_at)).limit(10)
+            )
+            for t in recent_res.scalars().all():
+                pnl_val = float(t.realized_pnl or 0)
+                sign = "+" if pnl_val >= 0 else ""
+                pair_lbl = (t.entry or {}).get("pair") or (t.entry_signal or {}).get("pair") or t.trade_id
+                recent_lines.append(f"`{pair_lbl}` {t.exit_reason or '-'} `{sign}{pnl_val:.4f}`")
+        else:
+            for model_cls in (_active_outcome_model(), TradeOutcome if _active_outcome_model() is PaperTradeOutcome else PaperTradeOutcome):
+                out_res = await db.execute(
+                    select(
+                        func.sum(model_cls.pnl_abs).label("total_pnl"),
+                        func.count(model_cls.trade_id).label("total_trades"),
+                        func.sum(case((model_cls.pnl_abs > 0, 1), else_=0)).label("wins"),
+                    )
+                )
+                out_eq = out_res.first()
+                if out_eq and (out_eq.total_trades or 0) > 0:
+                    total_trades = int(out_eq.total_trades or 0)
+                    total_pnl = float(out_eq.total_pnl or 0)
+                    wins = int(out_eq.wins or 0)
+                    recent_out = await db.execute(
+                        select(model_cls).order_by(desc(model_cls.timestamp_exit)).limit(10)
+                    )
+                    for t in recent_out.scalars().all():
+                        pnl_val = float(t.pnl_abs or 0)
+                        sign = "+" if pnl_val >= 0 else ""
+                        recent_lines.append(f"`{t.pair}` {t.exit_reason or '-'} `{sign}{pnl_val:.4f}`")
+                    break
+
+    win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
     embed = discord.Embed(
         title="Equity Summary",
         color=COLOR_GREEN if total_pnl >= 0 else COLOR_RED,
@@ -374,22 +494,18 @@ async def cmd_equity(interaction: discord.Interaction):
     embed.add_field(name="Total Trades", value=str(total_trades), inline=True)
     embed.add_field(name="Win Rate", value=f"`{win_rate:.1f}%`", inline=True)
     embed.add_field(name="Total Costs", value=f"`{total_costs:.4f}` USDT", inline=True)
-    if recent:
-        lines = []
-        for t in recent:
-            pnl_val = float(t.realized_pnl or 0)
-            sign = "+" if pnl_val >= 0 else ""
-            lines.append(f"`{t.pair}` {t.exit_reason} `{sign}{pnl_val:.4f}`")
-        embed.add_field(name="Recent Trades", value="\n".join(lines), inline=False)
+    if recent_lines:
+        embed.add_field(name="Recent Trades", value="\n".join(recent_lines), inline=False)
     await interaction.followup.send(embed=embed)
 
 
 @bot.tree.command(name="logs", description="Tampilkan N incident terbaru")
-@app_commands.describe(count="Jumlah incident yang ditampilkan (default: 10)")
+@app_commands.describe(count="Jumlah incident yang ditampilkan (default: 10, max: 20)")
 async def cmd_logs(interaction: discord.Interaction, count: int = 10):
     if not authorized(interaction):
         await interaction.response.send_message("Unauthorized", ephemeral=True)
         return
+    count = max(1, min(int(count), 20))
     await interaction.response.defer()
     async with AsyncSessionLocal() as db:
         res = await db.execute(
@@ -562,11 +678,16 @@ async def handle_trade_closed(msg: dict):
         return
     outcome = msg.get("outcome", msg)
     pair = outcome.get("pair", outcome.get("symbol", "?"))
-    pnl = outcome.get("realized_pnl", outcome.get("pnl"))
+    pnl = outcome.get("pnl_abs")
+    if pnl is None:
+        pnl = outcome.get("realized_pnl", outcome.get("pnl"))
+    pnl_pct = outcome.get("pnl_pct")
     try:
         pnl_f = float(pnl) if pnl is not None else None
         color = COLOR_GREEN if (pnl_f or 0) >= 0 else COLOR_RED
-        pnl_str = f"{pnl_f:+.2f} USDT" if pnl_f is not None else "?"
+        pnl_str = f"{pnl_f:+.4f} USDT" if pnl_f is not None else "?"
+        if pnl_pct is not None:
+            pnl_str = f"{pnl_str} ({float(pnl_pct):+.2%})"
     except (TypeError, ValueError):
         color, pnl_str = COLOR_GRAY, str(pnl)
     embed = discord.Embed(
@@ -601,6 +722,20 @@ async def daily_report():
             ).where(TradeDossier.closed_at.isnot(None))
         )
         stats = res.first()
+        if not stats or not stats.trades:
+            for model_cls in (_active_outcome_model(), TradeOutcome if _active_outcome_model() is PaperTradeOutcome else PaperTradeOutcome):
+                out_res = await db.execute(
+                    select(
+                        func.count(model_cls.trade_id).label("trades"),
+                        func.sum(model_cls.pnl_abs).label("pnl"),
+                        func.sum(case((model_cls.pnl_abs > 0, 1), else_=0)).label("wins"),
+                        func.sum(case((model_cls.pnl_abs <= 0, 1), else_=0)).label("losses"),
+                    )
+                )
+                cand_stats = out_res.first()
+                if cand_stats and cand_stats.trades:
+                    stats = cand_stats
+                    break
     if not stats or not stats.trades:
         return
     wins     = stats.wins or 0
@@ -609,7 +744,7 @@ async def daily_report():
     pnl      = float(stats.pnl or 0)
     win_rate = wins / trades * 100 if trades > 0 else 0
     embed = discord.Embed(
-        title=f"Daily Report - {datetime.now().strftime('%Y-%m-%d')}",
+        title=f"Daily Report - {datetime.now(UTC).strftime('%Y-%m-%d')}",
         color=COLOR_GREEN if pnl >= 0 else COLOR_RED,
         timestamp=datetime.now(UTC),
     )
@@ -624,6 +759,12 @@ async def daily_report():
 
 
 async def main():
+    if is_placeholder_secret(DISCORD_TOKEN):
+        logger.warning(
+            "Discord bot disabled: secrets/discord_bot_token.txt is empty or placeholder. "
+            "Set a valid bot token and start with `docker compose --profile discord up -d`."
+        )
+        return
     await init_db()
     await setup_alerts()
     scheduler.add_job(daily_report, CronTrigger(hour=0, minute=5))
