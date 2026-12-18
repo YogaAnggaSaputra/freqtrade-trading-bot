@@ -279,7 +279,6 @@ MIT License — see [LICENSE](LICENSE) file.
 
 - [Freqtrade Documentation](https://www.freqtrade.io/)
 - [Binance Futures API](https://binance-docs.github.io/apidocs/futures/en/)
-- [Original VPS](https://github.com/YogaAnggaSaputra) — Private backup
 
 ---
 
