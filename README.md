@@ -1,15 +1,15 @@
 <div align="center">
 
-# Freqtrade Trading Bot
+<img src="https://capsule-render.vercel.app/api?type=rect&color=0d1117&height=130&section=header&text=FREQTRADE%20TRADING%20BOT&fontSize=34&fontColor=f0b90b&fontAlignY=42&desc=layered%20risk%20management%20%C2%B7%20ml%20integration%20%C2%B7%20microservices&descAlignY=66&descSize=15&descColor=8b949e" width="100%"/>
 
-**AI-powered cryptocurrency trading system built on Freqtrade, with layered
-risk management, machine-learning integration, and a microservice architecture**
+AI-powered cryptocurrency trading system built on Freqtrade, with layered
+risk management, machine-learning integration, and a microservice architecture.
 
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Freqtrade](https://img.shields.io/badge/Freqtrade-2026.3-2E7D32)](https://www.freqtrade.io/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
-[![Binance Futures](https://img.shields.io/badge/Exchange-Binance%20Futures-F0B90B?logo=binance)](https://www.binance.com/en/futures)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11+-161b22?style=flat-square&logo=python&logoColor=f0b90b)](https://www.python.org/)
+[![Freqtrade](https://img.shields.io/badge/Freqtrade-2026.3-161b22?style=flat-square&logoColor=f0b90b)](https://www.freqtrade.io/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-161b22?style=flat-square&logo=docker&logoColor=f0b90b)](https://docs.docker.com/compose/)
+[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-161b22?style=flat-square&logo=binance&logoColor=f0b90b)](https://www.binance.com/en/futures)
+[![License: MIT](https://img.shields.io/badge/License-MIT-161b22?style=flat-square&logoColor=f0b90b)](LICENSE)
 
 </div>
 
